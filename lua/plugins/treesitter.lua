@@ -8,6 +8,7 @@ return {
         "html",
         "javascript",
         "kotlin",
+        "latex",
         "json",
         "lua",
         "markdown",

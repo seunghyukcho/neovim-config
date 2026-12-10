@@ -1,0 +1,413 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# dependencies = ["pylatexenc>=2.10,<3"]
+# ///
+"""LaTeX 수식(stdin) -> 유니코드 텍스트(stdout). render-markdown.nvim의 latex converter용.
+
+latex2text는 모르는 명령을 조용히 지워버리기 때문에 직접 만든 변환기.
+- 기호: unicode-math-table.tex(약 2400개) + 흔히 쓰는 별칭(\\le, \\to, \\llbracket ...)
+- 위/아래 첨자는 가능한 경우 유니코드 첨자(x², xᵢ)로, 아니면 x^(...) 형태로
+- \\frac, \\sqrt, \\mathbb/\\mathcal/..., 악센트, \\text, \\left/\\right, cases/matrix 등 지원
+- 모르는 명령은 지우지 않고 \\name 그대로 남긴다 (절대 사라지지 않음)
+"""
+
+import os
+import re
+import sys
+import unicodedata
+
+from pylatexenc.latexwalker import (
+    LatexCharsNode,
+    LatexCommentNode,
+    LatexEnvironmentNode,
+    LatexGroupNode,
+    LatexMacroNode,
+    LatexMathNode,
+    LatexSpecialsNode,
+    LatexWalker,
+    get_default_latex_context_db,
+)
+from pylatexenc.macrospec import MacroSpec
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+# ---------------------------------------------------------------- symbol table
+
+SYMBOLS = {}
+with open(os.path.join(HERE, "unicode-math-table.tex"), encoding="utf-8") as f:
+    for m in re.finditer(r'\\UnicodeMathSymbol\{"([0-9A-Fa-f]+)\}\{\\(\w+)\s*\}', f.read()):
+        SYMBOLS[m.group(2)] = chr(int(m.group(1), 16))
+
+ALIASES = {
+    # relations / arrows
+    "le": "≤", "ge": "≥", "ne": "≠", "neq": "≠", "to": "→", "gets": "←",
+    "implies": "⟹", "impliedby": "⟸", "iff": "⟺", "mapsto": "↦",
+    "longrightarrow": "⟶", "longleftarrow": "⟵", "longmapsto": "⟼",
+    "rightharpoonup": "⇀", "leftharpoonup": "↼", "hookrightarrow": "↪",
+    "restriction": "↾", "upharpoonright": "↾",
+    # delimiters
+    "llbracket": "⟦", "rrbracket": "⟧", "lbrack": "[", "rbrack": "]",
+    "lbrace": "{", "rbrace": "}", "langle": "⟨", "rangle": "⟩",
+    "lvert": "|", "rvert": "|", "vert": "|", "lVert": "‖", "rVert": "‖", "Vert": "‖",
+    "lceil": "⌈", "rceil": "⌉", "lfloor": "⌊", "rfloor": "⌋", "backslash": "\\",
+    "llparenthesis": "⦇", "rrparenthesis": "⦈", "llangle": "⟪", "rrangle": "⟫",
+    # logic / sets
+    "land": "∧", "lor": "∨", "lnot": "¬", "neg": "¬", "emptyset": "∅",
+    "owns": "∋", "setminus": "∖", "smallsetminus": "∖",
+    # misc
+    "dots": "…", "ldots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱",
+    "colon": ":", "mid": "∣", "nmid": "∤", "parallel": "∥", "perp": "⊥",
+    "circ": "∘", "bullet": "∙", "star": "⋆", "ast": "∗", "prime": "′",
+    "hbar": "ℏ", "ell": "ℓ", "Re": "ℜ", "Im": "ℑ", "wp": "℘", "aleph": "ℵ",
+    "qed": "∎", "Box": "□", "square": "□", "blacksquare": "■", "triangle": "△",
+    "dag": "†", "ddag": "‡", "S": "§", "P": "¶", "copyright": "©",
+    "vDash": "⊨", "models": "⊨", "vdash": "⊢", "dashv": "⊣",
+    "approx": "≈", "sim": "∼", "simeq": "≃", "cong": "≅", "equiv": "≡",
+    "propto": "∝", "pm": "±", "mp": "∓", "times": "×", "div": "÷", "cdot": "⋅",
+    "infty": "∞", "partial": "∂", "nabla": "∇", "forall": "∀", "exists": "∃",
+    "nexists": "∄", "varnothing": "∅", "top": "⊤", "bot": "⊥",
+    "lhd": "⊲", "rhd": "⊳", "unlhd": "⊴", "unrhd": "⊵",
+    # escaped characters
+    "{": "{", "}": "}", "%": "%", "$": "$", "#": "#", "&": "&", "_": "_",
+    "|": "‖", "textbackslash": "\\", "textasciitilde": "~",
+    # spacing
+    ",": " ", ";": " ", ":": " ", ">": " ", " ": " ", "quad": "  ", "qquad": "    ",
+    "!": "", "enspace": " ", "thinspace": " ", "medspace": " ", "thickspace": " ",
+    "/": "", "nobreak": "", "displaystyle": "", "textstyle": "", "scriptstyle": "",
+    "scriptscriptstyle": "", "limits": "", "nolimits": "", "relax": "", "middle": "",
+    "big": "", "Big": "", "bigg": "", "Bigg": "", "bigl": "", "bigr": "", "Bigl": "",
+    "Bigr": "", "biggl": "", "biggr": "", "Biggl": "", "Biggr": "", "bigm": "", "Bigm": "",
+}
+
+# 이름이 곧 출력인 연산자 (\sin x -> sin x)
+OPERATORS = set(
+    "arccos arcsin arctan arg cos cosh cot coth csc deg det dim exp gcd hom inf ker lg lim "
+    "liminf limsup ln log max min Pr sec sin sinh sup tan tanh argmax argmin mod bmod".split()
+)
+
+# 뒤에 공백을 두는 큰 연산자
+BIG_OPERATORS = set("∑∏∐∫∬∭∮∯∰⋃⋂⋁⋀⨁⨂⨀⨄⨆")
+
+# --------------------------------------------------------------- font letters
+
+FONT_PREFIX = {
+    "mathbb": "Bbb", "mathbbm": "Bbb", "mathds": "Bbb", "Bbb": "Bbb",
+    "mathcal": "mscr", "mathscr": "mscr", "mathfrak": "mfrak",
+    "mathbf": "mbf", "boldsymbol": "mbfit", "bm": "mbfit", "mathbfit": "mbfit",
+    "mathit": "mit", "mathsf": "msans", "mathtt": "mtt",
+}
+DIGIT_NAMES = "zero one two three four five six seven eight nine".split()
+PLAIN_FONTS = {"mathrm", "mathnormal", "text", "textrm", "textnormal", "textup", "mbox",
+               "hbox", "textsf", "texttt", "textbf", "textit", "textsl", "emph", "mathup",
+               "operatorname", "operatornamewithlimits", "mathop", "mathord", "mathrel",
+               "mathbin", "mathopen", "mathclose", "mathpunct", "fbox", "boxed", "hspace"}
+TEXT_MODE = {"text", "textrm", "textnormal", "textup", "mbox", "hbox", "textsf",
+             "texttt", "textbf", "textit", "textsl", "emph"}
+
+
+def font_char(prefix, ch):
+    if ch.isalpha() and ch.isascii():
+        name = prefix + ch
+        if prefix == "Bbb" and name not in SYMBOLS:
+            name = "Bbb" + ch
+        return SYMBOLS.get(name, ch)
+    if ch.isdigit():
+        p = {"Bbb": "Bbb", "mbf": "mbf", "mbfit": "mbf", "msans": "msans", "mtt": "mtt"}.get(prefix)
+        if p:
+            return SYMBOLS.get(p + DIGIT_NAMES[int(ch)], ch)
+    return ch
+
+
+# --------------------------------------------------------- super / subscripts
+
+SUP = dict(zip("0123456789+-=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVWαβγδεθιφχ′*∗",
+               "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵅᵝᵞᵟᵋᶿᶥᵠᵡ′**"))
+SUP["′"] = "′"
+SUB = dict(zip("0123456789+-=()aehijklmnoprstuvxβγρφχ",
+               "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓᵦᵧᵨᵩᵪ"))
+
+
+def script(base_marker, text, table):
+    t = text.strip()
+    if all(c in table for c in t.replace(" ", "")):
+        t = t.replace(" ", "")
+    if not t:
+        return ""
+    if all(c in table for c in t):
+        return "".join(table[c] for c in t)
+    if t in ("′", "′′", "′′′", "*", "∗", "†", "‡", "∘", "⊤", "⊥"):
+        return t if base_marker == "^" else "_" + t
+    if len(t) == 1:
+        return base_marker + t
+    return base_marker + "(" + t + ")"
+
+
+# -------------------------------------------------------------------- accents
+
+ACCENTS = {
+    "hat": "\u0302", "widehat": "\u0302", "check": "\u030C", "widecheck": "\u030C",
+    "tilde": "\u0303", "widetilde": "\u0303", "bar": "\u0304", "overline": "\u0305",
+    "underline": "\u0332", "vec": "\u20D7", "overrightarrow": "\u20D7",
+    "overleftarrow": "\u20D6", "dot": "\u0307", "ddot": "\u0308", "dddot": "\u20DB",
+    "acute": "\u0301", "grave": "\u0300", "breve": "\u0306", "mathring": "\u030A",
+}
+
+# ------------------------------------------------------------- parsing setup
+
+ARGSPECS = {
+    "frac": "{{", "dfrac": "{{", "tfrac": "{{", "cfrac": "[{{", "binom": "{{", "dbinom": "{{",
+    "tbinom": "{{", "sqrt": "[{", "overset": "{{", "underset": "{{", "stackrel": "{{",
+    "overbrace": "{", "underbrace": "{", "xrightarrow": "[{", "xleftarrow": "[{",
+    "substack": "{", "pmod": "{", "phantom": "{", "hphantom": "{", "vphantom": "{",
+    "color": "{", "textcolor": "{{", "colorbox": "{{", "cancel": "{", "bcancel": "{",
+    "xcancel": "{", "sout": "{", "not": "", "tag": "*{", "label": "{", "hspace": "*{",
+    "vspace": "*{",
+}
+for name in list(FONT_PREFIX) + list(PLAIN_FONTS) + list(ACCENTS):
+    ARGSPECS.setdefault(name, "{")
+
+DB = get_default_latex_context_db()
+DB.add_context_category(
+    "latex2unicode",
+    prepend=True,
+    macros=[MacroSpec(name, spec) for name, spec in ARGSPECS.items()],
+)
+
+
+def display_width(s):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 0 if unicodedata.combining(c) else 1
+               for c in s)
+
+
+# ------------------------------------------------------------------ rendering
+
+class Renderer:
+    def __init__(self, src):
+        self.src = src
+
+    def nodes(self, nodelist, text_mode=False):
+        """nodelist -> string, ^/_ 첨자 처리 포함."""
+        atoms = []  # 렌더링된 조각들. '^' / '_' 는 그대로 표시자로 둔다.
+        for n in nodelist or []:
+            if n is None or isinstance(n, LatexCommentNode):
+                continue
+            if isinstance(n, LatexCharsNode):
+                for c in n.chars:
+                    if c in "^_" and not text_mode:
+                        atoms.append(("op", c))
+                    elif c.isspace() and not text_mode:
+                        continue
+                    elif c == "'" and not text_mode:
+                        atoms.append(("text", "′"))
+                    elif c == "~":
+                        atoms.append(("text", " "))
+                    else:
+                        atoms.append(("text", c))
+            elif isinstance(n, LatexGroupNode) and atoms and atoms[-1][0] == "unknown":
+                # 모르는 명령 뒤의 {인자}는 중괄호째 보여준다: \foo{bar}
+                atoms.append(("text", "{" + self.node(n, text_mode) + "}"))
+            elif isinstance(n, LatexMacroNode) and n.macroname in OPERATORS:
+                atoms.append(("bigop", self.node(n, text_mode)))
+            else:
+                text = self.node(n, text_mode)
+                if isinstance(n, LatexMacroNode) and text.startswith("\\") and len(text) > 1:
+                    atoms.append(("unknown", text))
+                elif text in BIG_OPERATORS:
+                    atoms.append(("bigop", text))
+                else:
+                    atoms.append(("text", text))
+
+        out = []
+        pending_space = False  # \sum, \max 같은 연산자 뒤(첨자 다음)에 공백
+        i = 0
+        while i < len(atoms):
+            kind, val = atoms[i]
+            if kind == "op":
+                arg = atoms[i + 1][1] if i + 1 < len(atoms) and atoms[i + 1][0] != "op" else ""
+                out.append(script(val, arg, SUP if val == "^" else SUB))
+                i += 2
+                continue
+            if pending_space and out and not out[-1].endswith(" ") and val[:1] not in ")]}|,.;":
+                out.append(" ")
+            pending_space = kind == "bigop"
+            if "\n" in val and not text_mode:
+                # 여러 줄(cases, matrix 등): 이어지는 줄을 앞부분 너비만큼 들여쓴다
+                prefix = self.space_operators("".join(out))
+                if prefix and not prefix.endswith(" "):
+                    prefix += " "
+                indent = " " * display_width(prefix.split("\n")[-1])
+                out = [prefix]
+                val = val.replace("\n", "\n" + indent)
+            out.append(val)
+            if kind == "unknown" and i + 1 < len(atoms) and atoms[i + 1][1][:1].isalnum():
+                out.append(" ")
+            i += 1
+        s = "".join(out)
+        if not text_mode:
+            s = self.space_operators(s)
+        return s
+
+    @staticmethod
+    def space_operators(s):
+        """관계 기호 주변 공백 정리. 줄 앞 들여쓰기(정렬용)는 보존한다."""
+        def line(l):
+            lead = l[: len(l) - len(l.lstrip(" "))]
+            l = re.sub(r" *(:=|[=<>≤≥≠≈≡∼≃≅→←↦⇒⇐⇔⟹⟸⟺⇀↪⟶∈∉⊂⊃⊆⊇⊊⊋⊨⊢∣∝:]) *", r" \1 ", l.lstrip(" "))
+            l = re.sub(r" *, *", ", ", l)
+            l = re.sub(r"(?<=\S) {2}(?=\S)", " ", l)
+            return lead + l.strip(" ")
+        return "\n".join(line(l) for l in s.split("\n"))
+
+    def group(self, n, text_mode=False):
+        if n is None:
+            return ""
+        if isinstance(n, LatexGroupNode):
+            return self.nodes(n.nodelist, text_mode)
+        return self.node(n, text_mode)
+
+    def args(self, n):
+        if n.nodeargd and n.nodeargd.argnlist:
+            return list(n.nodeargd.argnlist)
+        return []
+
+    def node(self, n, text_mode=False):
+        if isinstance(n, LatexGroupNode):
+            return self.nodes(n.nodelist, text_mode)
+        if isinstance(n, LatexMathNode):
+            return self.nodes(n.nodelist)
+        if isinstance(n, LatexSpecialsNode):
+            c = n.specials_chars
+            return {"&": "\u2002\u2002", "~": " ", "''": "″", "``": "“", "--": "–", "---": "—"}.get(c, c)
+        if isinstance(n, LatexEnvironmentNode):
+            return self.environment(n)
+        if isinstance(n, LatexMacroNode):
+            return self.macro(n, text_mode)
+        return n.latex_verbatim() if hasattr(n, "latex_verbatim") else ""
+
+    @staticmethod
+    def wrap(s):
+        """분수 등에서 여러 글자면 괄호로 감싼다."""
+        s = s.strip()
+        if len(s) <= 1 or re.fullmatch(r"[\w.]+|\(.*\)|√\S+", s) and not re.search(r"[\s+\-−]", s):
+            return s
+        return "(" + s + ")"
+
+    def macro(self, n, text_mode):
+        name = n.macroname
+        a = self.args(n)
+
+        if name in FONT_PREFIX:
+            return "".join(font_char(FONT_PREFIX[name], c) for c in self.group(a[0]))
+        if name in PLAIN_FONTS:
+            return self.group(a[-1] if a else None, text_mode=name in TEXT_MODE)
+        if name in ACCENTS:
+            body = self.group(a[0])
+            if len(body) <= 1:
+                return body + ACCENTS[name]
+            if name in ("overline", "underline", "bar"):
+                return "".join(c + ACCENTS[name] for c in body)
+            return "(" + body + ")" + ACCENTS[name]
+        if name in ("frac", "dfrac", "tfrac", "cfrac"):
+            return self.wrap(self.group(a[-2])) + "/" + self.wrap(self.group(a[-1]))
+        if name in ("binom", "dbinom", "tbinom"):
+            return "(" + self.group(a[0]) + " choose " + self.group(a[1]) + ")"
+        if name == "sqrt":
+            idx, body = self.group(a[0]).strip(), self.group(a[1])
+            root = {"": "√", "2": "√", "3": "∛", "4": "∜"}.get(idx)
+            if root is None:
+                root = script("^", idx, SUP).lstrip("^") + "√"
+            return root + (body if len(body) == 1 else "(" + body + ")")
+        if name in ("overset", "stackrel"):
+            return self.group(a[1]) + script("^", self.group(a[0]), SUP)
+        if name == "underset":
+            return self.group(a[1]) + script("_", self.group(a[0]), SUB)
+        if name in ("overbrace", "underbrace", "substack", "cancel", "bcancel", "xcancel", "sout",
+                    "boxed", "fbox"):
+            return self.group(a[0])
+        if name in ("xrightarrow", "xleftarrow"):
+            arrow = "→" if name == "xrightarrow" else "←"
+            return arrow + script("^", self.group(a[1]), SUP)
+        if name in ("phantom", "hphantom", "vphantom", "label", "tag", "vspace", "color"):
+            return ""
+        if name in ("textcolor", "colorbox"):
+            return self.group(a[1])
+        if name == "pmod":
+            return " (mod " + self.group(a[0]) + ")"
+        if name in ("bmod", "mod"):
+            return " mod "
+        if name in ("left", "right", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr"):
+            return ""  # 뒤따르는 구분자 매크로/문자가 그대로 출력된다
+        if name == "not":
+            return "\u0338"
+        if name == "\\":
+            return "\n"
+        if name in OPERATORS:
+            return name
+        if name in ALIASES:
+            return ALIASES[name]
+        if name in SYMBOLS:
+            return SYMBOLS[name]
+        if "mup" + name in SYMBOLS:  # 그리스 문자: \alpha -> \mupalpha
+            return SYMBOLS["mup" + name]
+        # 모르는 명령: 지우지 않고 그대로 보여준다
+        return "\\" + name + "".join("{" + self.group(x) + "}" for x in a if x is not None)
+
+    def environment(self, n):
+        env = n.environmentname.rstrip("*")
+        rows = self.rows(n.nodelist)
+        if env in ("cases", "dcases", "rcases"):
+            return "\n".join(("{ " if i == 0 else "\u2002\u2002") + "\u2002\u2002".join(r) for i, r in enumerate(rows))
+        brackets = {"pmatrix": "()", "bmatrix": "[]", "Bmatrix": "{}", "vmatrix": "||",
+                    "Vmatrix": "‖‖", "matrix": "  ", "smallmatrix": "  "}
+        if env in brackets:
+            l, r = brackets[env]
+            width = [max(len(row[j]) if j < len(row) else 0 for row in rows)
+                     for j in range(max(len(row) for row in rows))] if rows else []
+            return "\n".join(l + "\u2002" + "\u2002\u2002".join(c.ljust(width[j], "\u2002") for j, c in enumerate(row)) + "\u2002" + r
+                             for row in rows)
+        if env in ("align", "aligned", "alignat", "alignedat", "split", "eqnarray", "flalign"):
+            # & 는 정렬 지점: 첫 칸을 오른쪽 정렬해서 등호 위치를 맞춘다
+            w = max((display_width(r[0]) for r in rows if len(r) > 1), default=0)
+            return "\n".join(
+                (" " * (w - display_width(r[0])) + r[0] + " " + " ".join(r[1:])).rstrip() if len(r) > 1 else r[0]
+                for r in rows)
+        # gather, array, ...
+        return "\n".join("\u2002\u2002".join(r) for r in rows)
+
+    def rows(self, nodelist):
+        rows, cells, cur = [], [], []
+        for n in nodelist or []:
+            if isinstance(n, LatexMacroNode) and n.macroname == "\\":
+                cells.append(self.nodes(cur))
+                rows.append(cells)
+                cells, cur = [], []
+            elif isinstance(n, LatexSpecialsNode) and n.specials_chars == "&":
+                cells.append(self.nodes(cur))
+                cur = []
+            else:
+                cur.append(n)
+        cells.append(self.nodes(cur))
+        if any(c.strip() for c in cells):
+            rows.append(cells)
+        return [[c.strip() for c in r] for r in rows]
+
+
+def convert(src):
+    w = LatexWalker(src, latex_context=DB, tolerant_parsing=True)
+    nodelist, _, _ = w.get_latex_nodes(parsing_state=w.make_parsing_state(in_math_mode=True))
+    out = Renderer(src).nodes(nodelist)
+    lines = [l.rstrip() for l in out.strip("\n").split("\n")]
+    return "\n".join(l for l in lines if l.strip()) or src
+
+
+def main():
+    src = sys.stdin.read().strip()
+    src = re.sub(r"^\$+|\$+$", "", src).strip()
+    try:
+        print(convert(src))
+    except Exception:
+        print(src)  # 어떤 경우에도 원문은 보여준다
+
+
+if __name__ == "__main__":
+    main()
